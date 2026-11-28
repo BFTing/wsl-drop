@@ -6,5 +6,11 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ble-adv</AssemblyName>
     <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- self-contained single file is ~92 MB untrimmed: trim unused framework
+         code and compress the bundle (both only apply to publish) -->
+    <PublishTrimmed>true</PublishTrimmed>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <DebuggerSupport>false</DebuggerSupport>
   </PropertyGroup>
 </Project>
