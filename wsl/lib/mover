@@ -1,0 +1,36 @@
+#!/bin/bash
+# Move finished AirDrop files from the Linux staging dir (owly can't write to
+# /mnt/c: EINVAL) into the Windows folder, renaming "x (1).ext" on clashes.
+. /etc/airdrop-wsl.conf
+SRC="$STAGING_DIR"
+DST="$RECV_DIR"
+mkdir -p "$SRC" "$DST"
+
+move_one() {
+  local f="$1" name base ext target n=1
+  [ -f "$f" ] || return 0
+  name=$(basename "$f")
+  case "$name" in .*) return 0 ;; esac          # skip hidden/partial files
+  target="$DST/$name"
+  if [ -e "$target" ]; then
+    base="${name%.*}"; ext=""
+    [ "$base" != "$name" ] && ext=".${name##*.}"
+    while [ -e "$DST/$base ($n)$ext" ]; do n=$((n+1)); done
+    target="$DST/$base ($n)$ext"
+  fi
+  if cp -- "$f" "$target" && cmp -s -- "$f" "$target"; then
+    rm -f -- "$f"
+    echo "moved $name -> $target"
+  else
+    echo "copy failed for $name, left in $SRC" >&2
+    rm -f -- "$target"
+  fi
+}
+
+for f in "$SRC"/*; do move_one "$f"; done
+
+inotifywait -m -q -e close_write -e moved_to --format '%w%f' "$SRC" |
+while read -r f; do
+  sleep 1          # let the receiver finish any rename/metadata step
+  move_one "$f"
+done

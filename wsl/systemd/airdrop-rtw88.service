@@ -1,0 +1,11 @@
+[Unit]
+Description=AirDrop-WSL: load patched rtw88 driver (RTL8811AU/8821AU)
+Before=owlyd.service airdrop-radio.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/airdrop-wsl/rtw88-load
+
+[Install]
+WantedBy=multi-user.target

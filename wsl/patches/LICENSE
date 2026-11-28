@@ -1,0 +1,15 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+The patches in this directory modify the Linux kernel's rtw88 driver
+(drivers/net/wireless/realtek/rtw88), which is licensed under the GNU General
+Public License version 2. These patches are distributed under the same
+licence. The full text is available at:
+
+    https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt
+
+and in the kernel source tree as COPYING and LICENSES/preferred/GPL-2.0.
+
+They do not include any firmware. build-rtw88.sh downloads rtw8821a_fw.bin
+from linux-firmware at build time (Realtek's redistributable firmware licence,
+see LICENCE.rtlwifi_firmware.txt in linux-firmware) and embeds it in the module
+built on the user's own machine.

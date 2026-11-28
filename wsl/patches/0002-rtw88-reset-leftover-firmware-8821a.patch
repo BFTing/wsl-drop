@@ -1,0 +1,17 @@
+diff --git a/drivers/net/wireless/realtek/rtw88/mac.c b/drivers/net/wireless/realtek/rtw88/mac.c
+index eaa928bab..bec122d87 100644
+--- a/drivers/net/wireless/realtek/rtw88/mac.c
++++ b/drivers/net/wireless/realtek/rtw88/mac.c
+@@ -951,8 +951,11 @@ static int __rtw_download_firmware_legacy(struct rtw_dev *rtwdev,
+ 	int ret = 0;
+ 
+ 	/* reset firmware if still present */
+-	if (rtwdev->chip->id == RTW_CHIP_TYPE_8703B &&
++	if ((rtwdev->chip->id == RTW_CHIP_TYPE_8703B ||
++	     rtwdev->chip->id == RTW_CHIP_TYPE_8821A ||
++	     rtwdev->chip->id == RTW_CHIP_TYPE_8812A) &&
+ 	    rtw_read8_mask(rtwdev, REG_MCUFW_CTRL, BIT_RAM_DL_SEL)) {
++		rtw_info(rtwdev, "resetting firmware left running on the chip\n");
+ 		rtw_write8(rtwdev, REG_MCUFW_CTRL, 0x00);
+ 	}
+ 

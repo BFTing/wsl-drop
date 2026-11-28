@@ -1,0 +1,17 @@
+[Unit]
+Description=AirDrop-WSL: owly AirDrop receiver (auto-accept)
+After=airdrop-radio.service
+BindsTo=airdrop-radio.service
+
+[Service]
+TimeoutStartSec=infinity
+Environment=HOME=/root
+EnvironmentFile=/etc/airdrop-wsl.conf
+ExecStartPre=/bin/sh -c 'until ip link show awdl0 >/dev/null 2>&1; do sleep 2; done'
+ExecStart=/usr/bin/owly receive --accept --dir ${STAGING_DIR}
+KillSignal=SIGINT
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=airdrop-radio.service

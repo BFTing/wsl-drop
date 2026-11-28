@@ -1,0 +1,103 @@
+#!/bin/bash
+# airdrop-ctl: control/status helper. The Windows tray app calls this through
+# wsl.exe; it is also handy by hand.
+# Usage: airdrop-ctl status|start|stop|restart|logs|getname|setname NAME|browse OUT|send REQ
+. /etc/airdrop-wsl.conf
+UNITS="airdrop-radio airdrop-receive airdrop-mover"
+DROPIN=/etc/systemd/system/airdrop-receive.service.d/name.conf
+
+# in_outbox PATH: print PATH resolved, only if it is inside the tray's outbox.
+in_outbox() {
+  local box p
+  box=$(realpath -m "$WIN_APP_DIR/outbox")
+  p=$(realpath -m "$1")
+  case "$p" in "$box"/*) printf '%s' "$p" ;; *) echo "refused: $1 is outside $box" >&2; return 1 ;; esac
+}
+
+name() {
+  if [ -f "$DROPIN" ]; then
+    sed -n 's/.*--name "\(.*\)".*/\1/p' "$DROPIN"
+  else
+    hostname
+  fi
+}
+
+case "${1:-status}" in
+  status)
+    if ls /sys/class/net | grep -q '^wlx'; then echo "adapter=yes"; else echo "adapter=no"; fi
+    echo "radio=$(systemctl is-active airdrop-radio)"
+    echo "receiver=$(systemctl is-active airdrop-receive)"
+    echo "mover=$(systemctl is-active airdrop-mover)"
+    if ip link show awdl0 >/dev/null 2>&1; then echo "awdl=up"; else echo "awdl=down"; fi
+    p=$(journalctl -u airdrop-radio --no-pager -n 50 -o cat 2>/dev/null | grep '^peers:' | tail -1)
+    case "$p" in
+      ""|"peers: none") echo "peers=0" ;;
+      *) echo "peers=$(echo "$p" | sed 's/^peers: //' | tr ' ' '\n' | grep -c ':.*:')" ;;
+    esac
+    echo "name=$(name)"
+    # latest link received: owly prints it unindented and quoted after accepting
+    u=$(journalctl -u airdrop-receive --no-pager -n 200 -o cat 2>/dev/null | grep -E '^"https?://' | tail -1 | sed 's/^"//; s/"$//')
+    echo "lasturl=$u"
+    ;;
+  start)   systemctl start $UNITS ;;
+  stop)    systemctl stop airdrop-receive airdrop-radio ;;
+  restart) systemctl restart airdrop-radio; sleep 1; systemctl restart airdrop-receive ;;
+  logs)    journalctl -u airdrop-radio -u airdrop-receive -u airdrop-mover -u airdrop-rtw88 \
+                      -u airdrop-bluez-shim -u owlyd --no-pager -n 300 -o short-iso ;;
+  getname) name ;;
+  setname)
+    # The name goes into a systemd unit line: drop control chars (newlines would
+    # add unit lines), quotes, shell/systemd specials ($ ` \ % ;), cap 40 chars.
+    shift
+    n=$(printf '%s' "$*" | tr -d '[:cntrl:]"\\$`%;')
+    n=$(LC_ALL=C.UTF-8 bash -c 'printf "%s" "${1:0:40}"' _ "$n")
+    [ -n "$n" ] || { echo "empty name" >&2; exit 1; }
+    mkdir -p "$(dirname "$DROPIN")"
+    printf '[Service]\nExecStart=\nExecStart=/usr/bin/owly receive --accept --dir %s --name "%s"\n' "$STAGING_DIR" "$n" > "$DROPIN"
+    systemctl daemon-reload
+    systemctl restart airdrop-receive
+    echo "name=$n"
+    ;;
+  browse)
+    # browse OUTFILE: write one receiver name per line (atomically)
+    out=$(in_outbox "$2") || exit 2
+    cd /root
+    owly browse --name "$(name)" --seconds 25 2>/dev/null \
+      | grep -E '^[0-9a-f]{2}(:[0-9a-f]{2}){5} "' | sed -E 's/^[^"]*"([^"]*)".*/\1/' | sort -u > "$out.tmp"
+    mv -f "$out.tmp" "$out"
+    ;;
+  send)
+    # send REQFILE: lines are "TO:<name>", "URL:<link>" or Windows file paths.
+    # Writes REQFILE with .req replaced by .result: "rc=<n>" then owly's output.
+    # This runs as root: only take requests from the tray's outbox, only send
+    # Windows drive paths (X:\...), only http(s) links.
+    req=$(in_outbox "$2") || exit 2
+    case "$req" in *.req) ;; *) echo "not a .req file" >&2; exit 2 ;; esac
+    res="${req%.req}.result"
+    to=$(tr -d '\r' < "$req" | sed -n 's/^TO://p' | head -1 | tr -d '[:cntrl:]')
+    url=$(tr -d '\r' < "$req" | sed -n 's/^URL://p' | head -1)
+    if [ -n "$url" ] && ! printf '%s' "$url" | grep -qE '^https?://[^[:space:]"<>]+$'; then
+      { echo "rc=2"; echo "refused: not an http(s) link"; } > "$res"; exit 2
+    fi
+    files=()
+    while IFS= read -r w; do
+      [ -n "$w" ] || continue
+      if ! printf '%s' "$w" | grep -qE '^[A-Za-z]:\\'; then
+        { echo "rc=2"; echo "refused: not a Windows path: $w"; } > "$res"; exit 2
+      fi
+      files+=("$(wslpath -u "$w")")
+    done < <(tr -d '\r' < "$req" | grep -vE '^(TO|URL):')
+    # 45 s: the BLE wake-up + AWDL discovery can take longer than owly's default 30
+    args=(--name "$(name)" --seconds 45)
+    [ -n "$to" ] && args+=(--to "$to")
+    cd /root
+    if [ -n "$url" ]; then
+      out=$(owly send "${args[@]}" --url "$url" 2>&1); rc=$?
+    else
+      out=$(owly send "${args[@]}" "${files[@]}" 2>&1); rc=$?
+    fi
+    { echo "rc=$rc"; printf '%s\n' "$out"; } > "$res.tmp"
+    mv -f "$res.tmp" "$res"
+    ;;
+  *) echo "usage: airdrop-ctl status|start|stop|restart|logs|getname|setname NAME|browse OUT|send REQ" >&2; exit 2 ;;
+esac

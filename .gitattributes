@@ -1,0 +1,10 @@
+# Linux side must keep LF line endings even on a Windows checkout
+wsl/**            text eol=lf
+*.sh              text eol=lf
+*.patch           text eol=lf
+*.service         text eol=lf
+# Windows side
+*.ps1             text eol=crlf
+*.vbs             text eol=crlf
+*.cs              text eol=crlf
+*.csproj          text eol=crlf

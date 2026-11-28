@@ -1,0 +1,9 @@
+#!/bin/sh
+# Publish status for the Windows tray every 5 s, so the tray never has to poll
+# through wsl.exe (killing a wsl.exe client mid-call can crash WSL's /init).
+. /etc/airdrop-wsl.conf
+OUT="$WIN_APP_DIR/status.txt"
+while :; do
+  { /usr/local/bin/airdrop-ctl status; echo "time=$(date +%s)"; } > "$OUT.tmp" 2>/dev/null && mv -f "$OUT.tmp" "$OUT"
+  sleep 5
+done

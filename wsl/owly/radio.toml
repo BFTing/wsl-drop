@@ -1,0 +1,6 @@
+# /etc/owly/radio.toml for RTL8811AU/8821AU (rtw88_8821au) under WSL2.
+# owly marks this chip broken (owly issue #93: AWDL syncs, no data). On
+# channel 6 with Block-Ack aggregation off, transfers work both ways.
+allow_untested = true
+channels = [6]
+aggregation = false

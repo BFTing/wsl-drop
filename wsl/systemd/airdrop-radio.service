@@ -1,0 +1,17 @@
+[Unit]
+Description=AirDrop-WSL: owly AWDL radio on the USB adapter
+Requires=owlyd.service
+After=owlyd.service NetworkManager.service airdrop-rtw88.service
+
+[Service]
+TimeoutStartSec=infinity
+Environment=HOME=/root
+# wait until the adapter's interface exists (attached from Windows via usbipd)
+ExecStartPre=/bin/sh -c 'until ls /sys/class/net | grep -q "^wlx"; do sleep 3; done'
+ExecStart=/usr/bin/owly radio up
+KillSignal=SIGINT
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

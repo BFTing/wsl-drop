@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Minimal fake BlueZ for WSL: lets `owly send/browse` register its AirDrop
+BLE wake advert, and hands the advert to Windows through a file.
+
+Implements just enough of org.bluez on the system bus:
+  /                ObjectManager.GetManagedObjects
+  /org/bluez/hci0  Adapter1 (Powered), LEAdvertisingManager1
+                   (RegisterAdvertisement / UnregisterAdvertisement)
+On register it reads ManufacturerData from the caller's LEAdvertisement1 and
+writes  "ADV <company-hex> <data-hex> <seq>"  to OUT; on unregister (or when the
+caller exits) it writes  "STOP <seq>".  The Windows tray polls OUT and drives
+the real radio with ble-adv.exe.
+"""
+import os
+import dbus
+import dbus.service
+import dbus.mainloop.glib
+from gi.repository import GLib
+
+def _conf(key, default=None):
+    """Read KEY=value from /etc/airdrop-wsl.conf (written by setup.sh)."""
+    try:
+        with open("/etc/airdrop-wsl.conf") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                if k == key:
+                    return v.strip().strip('"')
+    except OSError:
+        pass
+    return default
+
+
+OUT = os.path.join(_conf("WIN_APP_DIR", "/tmp"), "ble.txt")
+BUS_NAME = "org.bluez"
+ADAPTER_PATH = "/org/bluez/hci0"
+ADAPTER = "org.bluez.Adapter1"
+MANAGER = "org.bluez.LEAdvertisingManager1"
+ADVERT = "org.bluez.LEAdvertisement1"
+PROPS = "org.freedesktop.DBus.Properties"
+OBJECT_MANAGER = "org.freedesktop.DBus.ObjectManager"
+
+seq = 0
+
+
+def publish(line):
+    global seq
+    seq += 1
+    tmp = OUT + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(f"{line} {seq}\n")
+    os.replace(tmp, OUT)
+    print(f"{line} {seq}", flush=True)
+
+
+class Root(dbus.service.Object):
+    def __init__(self, bus, adapter):
+        super().__init__(bus, "/")
+        self.adapter = adapter
+
+    @dbus.service.method(OBJECT_MANAGER, out_signature="a{oa{sa{sv}}}")
+    def GetManagedObjects(self):
+        return {dbus.ObjectPath(ADAPTER_PATH): self.adapter.all_props()}
+
+
+class Adapter(dbus.service.Object):
+    def __init__(self, bus):
+        super().__init__(bus, ADAPTER_PATH)
+        self.bus = bus
+        self.adverts = {}  # (sender, path) -> name-owner watch
+
+    def all_props(self):
+        return {
+            ADAPTER: {
+                "Address": dbus.String("00:00:00:00:00:00"),
+                "Name": dbus.String("AirDropTray"),
+                "Alias": dbus.String("AirDropTray"),
+                "Powered": dbus.Boolean(True),
+            },
+            MANAGER: {
+                "ActiveInstances": dbus.Byte(len(self.adverts)),
+                "SupportedInstances": dbus.Byte(1),
+            },
+        }
+
+    @dbus.service.method(PROPS, in_signature="ss", out_signature="v")
+    def Get(self, iface, name):
+        return self.all_props().get(iface, {}).get(name, dbus.Boolean(False))
+
+    @dbus.service.method(PROPS, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, iface):
+        return self.all_props().get(iface, {})
+
+    @dbus.service.method(PROPS, in_signature="ssv")
+    def Set(self, iface, name, value):
+        pass  # always powered
+
+    @dbus.service.method(MANAGER, in_signature="oa{sv}", sender_keyword="sender")
+    def RegisterAdvertisement(self, path, options, sender=None):
+        obj = self.bus.get_object(sender, path)
+        props = obj.GetAll(ADVERT, dbus_interface=PROPS)
+        data = props.get("ManufacturerData", {})
+        if not data:
+            raise dbus.exceptions.DBusException(
+                "no ManufacturerData", name="org.bluez.Error.InvalidArguments")
+        self.drop_all(emit=False)
+        company, value = next(iter(data.items()))
+        payload = bytes(int(b) for b in value)
+        key = (sender, str(path))
+        self.adverts[key] = self.bus.watch_name_owner(
+            sender, lambda owner, key=key: owner or self.drop(key))
+        publish(f"ADV {int(company):04x} {payload.hex()}")
+
+    @dbus.service.method(MANAGER, in_signature="o", sender_keyword="sender")
+    def UnregisterAdvertisement(self, path, sender=None):
+        self.drop((sender, str(path)))
+
+    def drop(self, key):
+        watch = self.adverts.pop(key, None)
+        if watch is not None:
+            watch.cancel()
+            if not self.adverts:
+                publish("STOP")
+
+    def drop_all(self, emit=True):
+        had = bool(self.adverts)
+        for watch in self.adverts.values():
+            watch.cancel()
+        self.adverts.clear()
+        if had and emit:
+            publish("STOP")
+
+
+def main():
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    name = dbus.service.BusName(BUS_NAME, bus, do_not_queue=True)
+    adapter = Adapter(bus)
+    Root(bus, adapter)
+    publish("STOP")
+    try:
+        GLib.MainLoop().run()
+    finally:
+        adapter.drop_all()
+        del name
+
+
+if __name__ == "__main__":
+    main()

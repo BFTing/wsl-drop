@@ -1,0 +1,15 @@
+#!/bin/sh
+# Load the patched rtw88 build (firmware embedded + leftover-firmware reset).
+# insmod, not modprobe: /lib/modules is an overlay WSL rebuilds on every boot.
+D=/opt/airdrop-wsl/rtw88
+if [ "$(uname -r)" != "$(cat $D/KERNEL 2>/dev/null)" ]; then
+  echo "WSL kernel is $(uname -r) but rtw88 was built for $(cat $D/KERNEL 2>/dev/null);" \
+       "run: sudo /opt/airdrop-wsl/src/build-rtw88.sh" >&2
+  exit 1
+fi
+modprobe usbcore
+modprobe mac80211
+modprobe led_class
+for m in rtw88_core rtw88_usb rtw88_88xxa rtw88_8821a rtw88_8821au; do
+  lsmod | grep -q "^$m " || insmod "$D/$m.ko"
+done

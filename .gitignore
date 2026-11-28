@@ -1,0 +1,10 @@
+# build output
+windows/ble-adv/bin/
+windows/ble-adv/obj/
+# runtime files (they live in the install dir, but keep them out if copied here)
+status.txt
+ble.txt
+settings.txt
+config.txt
+tray-error.log
+outbox/

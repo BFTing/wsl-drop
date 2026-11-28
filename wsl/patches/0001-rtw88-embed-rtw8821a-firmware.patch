@@ -1,0 +1,37 @@
+diff --git a/drivers/net/wireless/realtek/rtw88/main.c b/drivers/net/wireless/realtek/rtw88/main.c
+index dde2ea6a0..b3f8fc358 100644
+--- a/drivers/net/wireless/realtek/rtw88/main.c
++++ b/drivers/net/wireless/realtek/rtw88/main.c
+@@ -5,6 +5,8 @@
+ #include <linux/devcoredump.h>
+ 
+ #include "main.h"
++#include <linux/vmalloc.h>
++#include "rtw8821a_fw_blob.h"
+ #include "regd.h"
+ #include "fw.h"
+ #include "ps.h"
+@@ -1844,6 +1846,23 @@ static int rtw_load_firmware(struct rtw_dev *rtwdev, enum rtw_fw_type type)
+ 	fw->rtwdev = rtwdev;
+ 	init_completion(&fw->completion);
+ 
++	if (!strcmp(fw_name, "rtw88/rtw8821a_fw.bin")) {
++		/* WSL2: firmware embedded in the module, no file load */
++		struct firmware *efw = kzalloc(sizeof(*efw), GFP_KERNEL);
++		void *buf = efw ? vmalloc(rtw8821a_fw_blob_len) : NULL;
++
++		if (!buf) {
++			kfree(efw);
++			return -ENOMEM;
++		}
++		memcpy(buf, rtw8821a_fw_blob, rtw8821a_fw_blob_len);
++		efw->data = buf;
++		efw->size = rtw8821a_fw_blob_len;
++		rtw_info(rtwdev, "using embedded firmware %s\n", fw_name);
++		rtw_load_firmware_cb(efw, fw);
++		return 0;
++	}
++
+ 	ret = request_firmware_nowait(THIS_MODULE, true, fw_name, rtwdev->dev,
+ 				      GFP_KERNEL, fw, rtw_load_firmware_cb);
+ 	if (ret) {
