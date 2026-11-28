@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Install AirDrop-WSL: AirDrop between Windows and iPhone/Mac through a USB
+  Install wsl-drop: AirDrop between Windows and iPhone/Mac through a USB
   Wi-Fi adapter (RTL8811AU/8821AU) passed into WSL2.
 
 .DESCRIPTION
@@ -66,6 +66,23 @@ if (-not (Test-Path $Usbipd)) {
 }
 
 # ---- 3. Windows app files --------------------------------------------------
+# On an upgrade the tray is still running: stop it first, or the logon task
+# (MultipleInstances=IgnoreNew) keeps the old version running and ble-adv.exe
+# stays locked. WSL-side helpers are ended from inside Linux, so no wsl.exe
+# client gets killed mid-call.
+$running = Get-CimInstance Win32_Process | Where-Object {
+    ($_.Name -eq 'powershell.exe' -and $_.CommandLine -match 'AirDropTray\.ps1') -or
+    $_.Name -eq 'ble-adv.exe' -or
+    ($_.Name -eq 'usbipd.exe' -and $_.CommandLine -match 'auto-attach')
+}
+if ($running) {
+    Step 'Stopping the running tray app'
+    $running | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    & wsl.exe -d $Distro -u root --exec pkill -f usbip-auto-attach
+    & wsl.exe -d $Distro -u root --exec pkill -xf 'sleep infinity'
+    Start-Sleep -Seconds 1
+}
+
 Step "Tray app -> $InstallDir"
 New-Item -ItemType Directory -Force $InstallDir, $RecvDir, (Join-Path $InstallDir 'outbox') | Out-Null
 foreach ($f in 'AirDropTray.ps1', 'start.vbs', 'send.ps1', 'send.vbs', 'compact-wsl-disk.ps1') {
@@ -153,7 +170,7 @@ Step 'Autostart and Send To'
 $user = "$env:USERDOMAIN\$env:USERNAME"
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 $trigger.Delay = 'PT20S'
-Register-ScheduledTask -TaskName 'AirDropTray' -Description 'Start the AirDrop-WSL tray app at logon' -Force `
+Register-ScheduledTask -TaskName 'AirDropTray' -Description 'Start the wsl-drop tray app at logon' -Force `
     -Action (New-ScheduledTaskAction -Execute "$env:WINDIR\System32\wscript.exe" -Argument ('"' + (Join-Path $InstallDir 'start.vbs') + '"')) `
     -Trigger $trigger `
     -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited) `

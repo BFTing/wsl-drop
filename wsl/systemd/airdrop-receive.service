@@ -1,5 +1,5 @@
 [Unit]
-Description=AirDrop-WSL: owly AirDrop receiver (auto-accept)
+Description=wsl-drop: owly AirDrop receiver (auto-accept)
 After=airdrop-radio.service
 BindsTo=airdrop-radio.service
 

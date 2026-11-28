@@ -1,5 +1,5 @@
 [Unit]
-Description=AirDrop-WSL: publish status for the Windows tray
+Description=wsl-drop: publish status for the Windows tray
 
 [Service]
 ExecStart=/usr/local/lib/airdrop-wsl/status-loop

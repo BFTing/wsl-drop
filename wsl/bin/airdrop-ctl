@@ -26,7 +26,7 @@ name() {
 
 case "${1:-status}" in
   status)
-    if ls /sys/class/net | grep -q '^wlx'; then echo "adapter=yes"; else echo "adapter=no"; fi
+    if compgen -G '/sys/class/net/wlx*' >/dev/null; then echo "adapter=yes"; else echo "adapter=no"; fi
     echo "radio=$(systemctl is-active airdrop-radio)"
     echo "receiver=$(systemctl is-active airdrop-receive)"
     echo "mover=$(systemctl is-active airdrop-mover)"
@@ -84,7 +84,7 @@ case "${1:-status}" in
   browse)
     # browse OUTFILE: write one receiver name per line (atomically)
     out=$(in_outbox "$2") || exit 2
-    cd /root
+    cd /root || exit 1
     owly browse --name "$(name)" --seconds 25 2>/dev/null \
       | grep -E '^[0-9a-f]{2}(:[0-9a-f]{2}){5} "' | sed -E 's/^[^"]*"([^"]*)".*/\1/' | sort -u > "$out.tmp"
     mv -f "$out.tmp" "$out"
@@ -113,7 +113,7 @@ case "${1:-status}" in
     # 45 s: the BLE wake-up + AWDL discovery can take longer than owly's default 30
     args=(--name "$(name)" --seconds 45)
     [ -n "$to" ] && args+=(--to "$to")
-    cd /root
+    cd /root || exit 1
     if [ -n "$url" ]; then cmd=(owly send "${args[@]}" --url "$url")
     else cmd=(owly send "${args[@]}" "${files[@]}"); fi
     # Stream owly's output; keep REQ.progress current ("stage=… sent=N total=M")

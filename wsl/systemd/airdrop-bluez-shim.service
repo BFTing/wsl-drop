@@ -1,5 +1,5 @@
 [Unit]
-Description=AirDrop-WSL: fake BlueZ that hands owly's BLE wake advert to Windows
+Description=wsl-drop: fake BlueZ that hands owly's BLE wake advert to Windows
 After=dbus.service
 
 [Service]

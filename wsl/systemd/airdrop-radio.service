@@ -1,5 +1,5 @@
 [Unit]
-Description=AirDrop-WSL: owly AWDL radio on the USB adapter
+Description=wsl-drop: owly AWDL radio on the USB adapter
 Requires=owlyd.service
 After=owlyd.service NetworkManager.service airdrop-rtw88.service
 

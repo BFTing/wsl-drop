@@ -1,4 +1,4 @@
-﻿# AirDropTray.ps1 - system tray app for AirDrop-WSL: AirDrop between Windows and
+﻿# AirDropTray.ps1 - system tray app for wsl-drop: AirDrop between Windows and
 # iPhone/Mac through a USB Wi-Fi adapter in WSL2 (usbipd + owly).
 # Started hidden by start.vbs (Task Scheduler at logon); keeps WSL alive, keeps
 # the adapter attached, shows status, notifies on received files/links, sends.
@@ -758,7 +758,9 @@ $t0 = Get-Target
 if ($t0) { $miTarget.Text = "選擇傳送對象…（目前：$t0）" }
 Start-Ble
 $bleTimer.Start()
-Stop-AttachHelpers      # leftovers from an earlier tray instance
+# leftovers from an earlier tray instance (not when paused: calling into WSL
+# would boot it just to idle out again)
+if (-not $script:paused) { Stop-AttachHelpers }
 Start-Backend
 $timer.Start()
 Update-Status

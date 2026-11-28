@@ -1,4 +1,4 @@
-# AirDrop-WSL
+# wsl-drop
 
 在 Windows 上跟 iPhone／Mac 互傳 AirDrop——用一張便宜的 USB Wi-Fi 網卡（RTL8811AU／8821AU，例如 TP-Link Archer T2U Nano），透過 WSL2 跑 [owly](https://github.com/t4t5/owly) 的 AWDL／AirDrop。
 

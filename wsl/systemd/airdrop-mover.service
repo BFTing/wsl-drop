@@ -1,5 +1,5 @@
 [Unit]
-Description=AirDrop-WSL: move received files to the Windows folder
+Description=wsl-drop: move received files to the Windows folder
 After=local-fs.target
 
 [Service]
