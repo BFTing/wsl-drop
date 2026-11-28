@@ -76,4 +76,13 @@ for m in rtw88_core rtw88_usb rtw88_88xxa rtw88_8821a rtw88_8821au; do
 done
 echo "$KVER" > "$OUT/KERNEL"
 ls -l "$OUT"
+
+# The source tree is ~15 GB after a full module build and is only needed to
+# build again, which after a kernel update needs a new tree anyway.
+if [ "${KEEP_SRC:-0}" != 1 ]; then
+  echo "== removing build tree $SRC (set KEEP_SRC=1 to keep it)"
+  cd /
+  rm -rf "$SRC"
+  fstrim -v / 2>/dev/null || true   # let a later .vhdx compact reclaim the space
+fi
 echo "== done"

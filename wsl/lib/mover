@@ -1,36 +1,55 @@
 #!/bin/bash
-# Move finished AirDrop files from the Linux staging dir (owly can't write to
-# /mnt/c: EINVAL) into the Windows folder, renaming "x (1).ext" on clashes.
+# Move finished AirDrop items (files and folders) from the Linux staging dir
+# (owly can't write to /mnt/c: EINVAL) into the Windows folder, renaming
+# "x (1).ext" / "Folder (1)" on clashes.
+#
+# owly writes a received folder over time, so an entry is moved only once
+# nothing inside it has changed for QUIET seconds.
 . /etc/airdrop-wsl.conf
 SRC="$STAGING_DIR"
 DST="$RECV_DIR"
+QUIET=5
 mkdir -p "$SRC" "$DST"
 
+free_name() {   # free_name NAME ISDIR -> a name that doesn't exist in DST yet
+  local name="$1" isdir="$2" base ext n=1
+  [ -e "$DST/$name" ] || { printf '%s' "$name"; return; }
+  if [ "$isdir" = 1 ]; then base="$name"; ext=""
+  else base="${name%.*}"; ext=""; [ "$base" != "$name" ] && ext=".${name##*.}"; fi
+  while [ -e "$DST/$base ($n)$ext" ]; do n=$((n+1)); done
+  printf '%s' "$base ($n)$ext"
+}
+
+settled() {     # settled PATH -> true if nothing in it changed in the last QUIET s
+  [ -z "$(find "$1" -newermt "-$QUIET seconds" -print -quit 2>/dev/null)" ]
+}
+
 move_one() {
-  local f="$1" name base ext target n=1
-  [ -f "$f" ] || return 0
-  name=$(basename "$f")
-  case "$name" in .*) return 0 ;; esac          # skip hidden/partial files
-  target="$DST/$name"
-  if [ -e "$target" ]; then
-    base="${name%.*}"; ext=""
-    [ "$base" != "$name" ] && ext=".${name##*.}"
-    while [ -e "$DST/$base ($n)$ext" ]; do n=$((n+1)); done
-    target="$DST/$base ($n)$ext"
-  fi
-  if cp -- "$f" "$target" && cmp -s -- "$f" "$target"; then
-    rm -f -- "$f"
+  local e="$1" name isdir=0 target
+  name=$(basename "$e")
+  case "$name" in .*) return 0 ;; esac          # skip hidden/partial entries
+  [ -d "$e" ] && isdir=1
+  [ -f "$e" ] || [ "$isdir" = 1 ] || return 0
+  settled "$e" || return 0                       # still being written
+  target="$DST/$(free_name "$name" "$isdir")"
+  if cp -r --no-preserve=mode,ownership -- "$e" "$target" && diff -rq -- "$e" "$target" >/dev/null; then
+    rm -rf -- "$e"
     echo "moved $name -> $target"
   else
     echo "copy failed for $name, left in $SRC" >&2
-    rm -f -- "$target"
+    rm -rf -- "$target"
   fi
 }
 
-for f in "$SRC"/*; do move_one "$f"; done
+sweep() {
+  local e
+  for e in "$SRC"/* ; do [ -e "$e" ] && move_one "$e"; done
+}
 
-inotifywait -m -q -e close_write -e moved_to --format '%w%f' "$SRC" |
-while read -r f; do
-  sleep 1          # let the receiver finish any rename/metadata step
-  move_one "$f"
+sweep
+# wake on activity, or every QUIET s to pick up entries that just settled
+while :; do
+  inotifywait -q -r -t "$QUIET" -e close_write -e moved_to -e create "$SRC" >/dev/null 2>&1
+  sleep 1
+  sweep
 done

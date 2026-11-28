@@ -4,6 +4,8 @@
 # Usage: airdrop-ctl status|start|stop|restart|logs|getname|setname NAME|browse OUT|send REQ
 . /etc/airdrop-wsl.conf
 UNITS="airdrop-radio airdrop-receive airdrop-mover"
+REBUILD_STATE=/var/lib/airdrop-wsl/rebuild.state     # running | ok | failed
+REBUILD_LOG=/var/log/airdrop-rebuild.log
 DROPIN=/etc/systemd/system/airdrop-receive.service.d/name.conf
 
 # in_outbox PATH: print PATH resolved, only if it is inside the tray's outbox.
@@ -35,6 +37,11 @@ case "${1:-status}" in
       *) echo "peers=$(echo "$p" | sed 's/^peers: //' | tr ' ' '\n' | grep -c ':.*:')" ;;
     esac
     echo "name=$(name)"
+    built=$(cat /opt/airdrop-wsl/rtw88/KERNEL 2>/dev/null)
+    if [ -z "$built" ]; then echo "driver=missing"
+    elif [ "$built" != "$(uname -r)" ]; then echo "driver=mismatch"
+    else echo "driver=ok"; fi
+    echo "rebuild=$(cat "$REBUILD_STATE" 2>/dev/null || echo none)"
     # latest link received: owly prints it unindented and quoted after accepting
     u=$(journalctl -u airdrop-receive --no-pager -n 200 -o cat 2>/dev/null | grep -E '^"https?://' | tail -1 | sed 's/^"//; s/"$//')
     echo "lasturl=$u"
@@ -43,8 +50,24 @@ case "${1:-status}" in
   stop)    systemctl stop airdrop-receive airdrop-radio ;;
   restart) systemctl restart airdrop-radio; sleep 1; systemctl restart airdrop-receive ;;
   logs)    journalctl -u airdrop-radio -u airdrop-receive -u airdrop-mover -u airdrop-rtw88 \
-                      -u airdrop-bluez-shim -u owlyd --no-pager -n 300 -o short-iso ;;
+                      -u airdrop-bluez-shim -u owlyd --no-pager -n 300 -o short-iso
+           [ -f "$REBUILD_LOG" ] && { echo; echo "--- last driver rebuild ($REBUILD_LOG)"; tail -40 "$REBUILD_LOG"; } ;;
   getname) name ;;
+  rebuild)
+    # Rebuild the driver for the running kernel (15-30 min) as a transient
+    # systemd unit, so it doesn't depend on any wsl.exe client staying open.
+    if [ "$(cat "$REBUILD_STATE" 2>/dev/null)" = running ] && systemctl is-active -q airdrop-rebuild; then
+      echo "already running"; exit 0
+    fi
+    mkdir -p "$(dirname "$REBUILD_STATE")"
+    echo running > "$REBUILD_STATE"
+    systemctl reset-failed airdrop-rebuild 2>/dev/null
+    systemd-run --quiet --unit=airdrop-rebuild --collect /bin/bash -c \
+      "/opt/airdrop-wsl/src/build-rtw88.sh > $REBUILD_LOG 2>&1 \
+         && { echo ok > $REBUILD_STATE; systemctl restart airdrop-rtw88; systemctl restart airdrop-radio airdrop-receive; } \
+         || echo failed > $REBUILD_STATE"
+    echo "started; log: $REBUILD_LOG"
+    ;;
   setname)
     # The name goes into a systemd unit line: drop control chars (newlines would
     # add unit lines), quotes, shell/systemd specials ($ ` \ % ;), cap 40 chars.
@@ -91,13 +114,31 @@ case "${1:-status}" in
     args=(--name "$(name)" --seconds 45)
     [ -n "$to" ] && args+=(--to "$to")
     cd /root
-    if [ -n "$url" ]; then
-      out=$(owly send "${args[@]}" --url "$url" 2>&1); rc=$?
-    else
-      out=$(owly send "${args[@]}" "${files[@]}" 2>&1); rc=$?
-    fi
-    { echo "rc=$rc"; printf '%s\n' "$out"; } > "$res.tmp"
+    if [ -n "$url" ]; then cmd=(owly send "${args[@]}" --url "$url")
+    else cmd=(owly send "${args[@]}" "${files[@]}"); fi
+    # Stream owly's output; keep REQ.progress current ("stage=… sent=N total=M")
+    # so the tray can show progress and time out only when the transfer stalls.
+    prog="${req%.req}.progress"
+    publish() { printf '%s\n' "$1" > "$prog.tmp" && mv -f "$prog.tmp" "$prog"; }
+    publish "stage=searching sent=0 total=0"
+    out=""
+    while IFS= read -r l; do
+      out+="$l"$'\n'
+      case "$l" in
+        "sending to "*) publish "stage=connecting sent=0 total=0" ;;
+        accepted*)      publish "stage=sending sent=0 total=0" ;;
+        *" / "*" bytes"*)
+          set -- $l
+          publish "stage=sending sent=$1 total=$3" ;;
+      esac
+    # owly prints progress as "\rN / M bytes" on stderr; tr must be line-buffered
+    # (stdbuf -oL) or it holds the lines back in a 4 KB block buffer
+    done < <("${cmd[@]}" 2>&1 | stdbuf -oL tr '\r' '\n'; echo "__rc=${PIPESTATUS[0]}")
+    rc=$(printf '%s' "$out" | sed -n 's/^__rc=//p' | tail -1)
+    out=$(printf '%s' "$out" | grep -v '^__rc=')
+    { echo "rc=${rc:-1}"; printf '%s\n' "$out"; } > "$res.tmp"
     mv -f "$res.tmp" "$res"
+    rm -f "$prog"
     ;;
   *) echo "usage: airdrop-ctl status|start|stop|restart|logs|getname|setname NAME|browse OUT|send REQ" >&2; exit 2 ;;
 esac

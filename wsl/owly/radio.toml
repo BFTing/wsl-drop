@@ -4,3 +4,7 @@
 allow_untested = true
 channels = [6]
 aggregation = false
+# Sending to the iPhone at owly's default (faster) rate broke off after 64 KB-1.2 MB
+# ("connection closed before a response"); mcs3, 24 and 12 Mbit/s all delivered a
+# 4.7 MB file. mcs3 was the fastest of those (~175 KB/s).
+tx_rate = "mcs3"

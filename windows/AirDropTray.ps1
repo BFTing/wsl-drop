@@ -11,11 +11,34 @@ $AppDir   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Launcher = Join-Path $AppDir 'start.vbs'
 $Usbipd   = 'C:\Program Files\usbipd-win\usbipd.exe'
 
+# The user's real Downloads folder (it may have been moved to another drive or
+# OneDrive): the Known Folder path from the registry, not just %USERPROFILE%\Downloads.
+function Get-DownloadsDir {
+    try {
+        $v = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction Stop).'{374DE290-123F-4565-9164-39C4925E467B}'
+        if ($v) { return [Environment]::ExpandEnvironmentVariables($v) }
+    } catch {}
+    return (Join-Path $env:USERPROFILE 'Downloads')
+}
+
+# settings.txt: key=value lines the tray changes (target, paused)
+$SettingsFile = Join-Path $AppDir 'settings.txt'
+function Get-Setting([string]$key, [string]$default = '') {
+    try { foreach ($l in [IO.File]::ReadAllLines($SettingsFile)) { if ($l -like "$key=*") { return $l.Substring($key.Length + 1) } } } catch {}
+    return $default
+}
+function Set-Setting([string]$key, [string]$value) {
+    $lines = @()
+    try { $lines = @([IO.File]::ReadAllLines($SettingsFile) | Where-Object { $_ -and $_ -notlike "$key=*" }) } catch {}
+    $lines += "$key=$value"
+    [IO.File]::WriteAllLines($SettingsFile, [string[]]$lines, (New-Object Text.UTF8Encoding $false))
+}
+
 # config.txt (written by install.ps1):  distro=…  hwids=vvvv:pppp,…  recvdir=…
 $Config = @{
     distro  = 'Ubuntu-24.04'
     hwids   = '2357:011e,2357:0120,2357:011f'   # TP-Link Archer T2U Nano / Plus / T2U (RTL8811AU/8821AU)
-    recvdir = (Join-Path $env:USERPROFILE 'Downloads\AirDrop')
+    recvdir = (Join-Path (Get-DownloadsDir) 'AirDrop')
 }
 try {
     foreach ($l in [IO.File]::ReadAllLines((Join-Path $AppDir 'config.txt'))) {
@@ -103,9 +126,15 @@ function Get-Status {
 }
 
 function Get-StatusText($s) {
+    if ($script:paused)                     { return '已暫停接收（WSL 已釋放記憶體）' }
     if ($script:nanoState -eq 'missing')    { return '沒插 USB 網卡' }
     if ($script:nanoState -eq 'Not shared') { return '新 USB 孔需要共享：右鍵選「共享網卡（需管理員）」' }
     if (-not $s.ContainsKey('radio'))   { return '後端未回應（WSL 啟動中？）' }
+    if ($s.rebuild -eq 'running')       { return '正在重新編譯驅動（約 20 分鐘）…' }
+    if ($s.driver -eq 'mismatch' -or $s.driver -eq 'missing') {
+        if ($s.rebuild -eq 'failed')    { return '驅動重新編譯失敗：右鍵「開啟記錄」查看' }
+        return 'WSL 核心已更新：右鍵選「重新編譯驅動」'
+    }
     if ($s.adapter -ne 'yes')           { return '找不到網卡，請拔插 USB 網卡' }
     if ($s.receiver -eq 'inactive')     { return '已暫停接收' }
     if ($s.awdl -ne 'up')               { return '電台啟動中…' }
@@ -118,7 +147,11 @@ function Get-StatusText($s) {
 $script:keepAlive = $null
 $script:attacher  = $null
 
+$script:paused = ((Get-Setting 'paused') -eq '1')
+
 function Start-Backend {
+    # paused: nothing keeps WSL running, so it idles out and frees its memory
+    if ($script:paused) { return }
     if (-not $script:keepAlive -or $script:keepAlive.HasExited) {
         $script:keepAlive = Start-Background 'wsl.exe' "$WslExec sleep infinity"
     }
@@ -261,12 +294,49 @@ $null = Add-Item '變更裝置名稱…' {
     }
 }
 $miPause = Add-Item '暫停接收' {
-    if ($miPause.Text -eq '暫停接收') {
-        Send-Ctl 'stop'
+    if (-not $script:paused) {
+        # stop receiving, then let go of WSL: no keep-alive, no attacher, so the
+        # WSL VM idles out and frees its ~1.5 GB of memory
+        $script:paused = $true
+        Set-Setting 'paused' '1'
+        Invoke-Hidden 'wsl.exe' "$WslExec /usr/local/bin/airdrop-ctl stop" | Out-Null
+        Stop-Attacher
+        Invoke-Hidden 'wsl.exe' "$WslExec pkill -xf `"sleep infinity`"" | Out-Null
         $miPause.Text = '繼續接收'
+        $tray.Notify(5000, 'AirDrop', '已暫停接收。WSL 閒置後會自動關閉，釋放記憶體。', 'Info')
     } else {
+        $script:paused = $false
+        Set-Setting 'paused' '0'
+        Start-Backend                 # boots WSL; the services start by themselves
         Send-Ctl 'start'
         $miPause.Text = '暫停接收'
+        $tray.Notify(5000, 'AirDrop', '繼續接收，約 30 秒後就緒', 'Info')
+    }
+    Update-Status
+}
+$null = Add-Item '壓縮 WSL 磁碟（需管理員）' {
+    $r = [System.Windows.Forms.MessageBox]::Show(
+        "WSL 的磁碟檔（ext4.vhdx）只會變大不會縮小，編譯驅動後可能佔 30 GB 以上。`n`n壓縮時會關閉整個 WSL（包括其他發行版和 Docker），約 1–5 分鐘，期間 AirDrop 暫停。要繼續嗎？",
+        '壓縮 WSL 磁碟', 'OKCancel', 'Question')
+    if ($r -ne 'OK') { return }
+    Stop-Attacher
+    # runs as the user (it asks for admin only for diskpart); the tray waits, so
+    # nothing restarts WSL while the disk is being compacted
+    $p = Start-Process powershell.exe -Wait -PassThru -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass',
+        '-File', "`"$(Join-Path $AppDir 'compact-wsl-disk.ps1')`"", '-Distro', $Distro)
+    if ($p.ExitCode -eq 0) { $tray.Notify(6000, 'AirDrop', 'WSL 磁碟已壓縮，AirDrop 約 30 秒後恢復。', 'Info') }
+    else { $tray.Notify(6000, 'AirDrop', '沒有完成壓縮 WSL 磁碟（取消或失敗）', 'Info') }
+    $script:keepAlive = $null
+    Start-Backend
+}
+$null = Add-Item '重新編譯驅動（WSL 核心更新後）' {
+    $r = [System.Windows.Forms.MessageBox]::Show(
+        "要為目前的 WSL 核心重新編譯網卡驅動嗎？`n`n大約需要 15–30 分鐘，期間會下載約 2 GB 的核心原始碼（完成後自動刪除）。可以繼續使用電腦。",
+        '重新編譯驅動', 'OKCancel', 'Question')
+    if ($r -eq 'OK') {
+        Start-Backend
+        Send-Ctl 'rebuild'
+        $tray.Notify(6000, 'AirDrop', '開始重新編譯驅動，完成後會自動啟動。', 'Info')
     }
 }
 $null = Add-Item '重新連接網卡' {
@@ -401,17 +471,28 @@ $tray.Add_MouseDoubleClick({ Start-Process explorer.exe $RecvDir })
 #  WinForms threading don't mix well, so we just compare the folder each tick)
 $script:clickTarget = $null      # @{ kind='file'|'url'; value=... }
 $script:known = @{}
-# files that arrived while the tray wasn't running still get the internet mark
-Get-ChildItem -File $RecvDir -ErrorAction SilentlyContinue | ForEach-Object { $script:known[$_.Name] = $true; Set-InternetMark $_.FullName }
+# mark a received file, or every file inside a received folder
+function Set-InternetMarkTree($item) {
+    if ($item.PSIsContainer) {
+        Get-ChildItem -LiteralPath $item.FullName -File -Recurse -ErrorAction SilentlyContinue | ForEach-Object { Set-InternetMark $_.FullName }
+    } else { Set-InternetMark $item.FullName }
+}
+# items that arrived while the tray wasn't running still get the internet mark
+Get-ChildItem -LiteralPath $RecvDir -ErrorAction SilentlyContinue | ForEach-Object { $script:known[$_.Name] = $true; Set-InternetMarkTree $_ }
 $script:lastUrl = $null          # set on the first status read, so old links don't notify
 
 function Check-NewItems($s) {
-    foreach ($f in Get-ChildItem -File $RecvDir -ErrorAction SilentlyContinue) {
+    foreach ($f in Get-ChildItem -LiteralPath $RecvDir -ErrorAction SilentlyContinue) {
         if (-not $script:known.ContainsKey($f.Name)) {
             $script:known[$f.Name] = $true
-            Set-InternetMark $f.FullName
+            Set-InternetMarkTree $f
             $script:clickTarget = @{ kind = 'file'; value = $f.FullName }
-            $tray.Notify(5000, '收到 AirDrop 檔案', "$($f.Name)（點這裡顯示）", 'Info')
+            if ($f.PSIsContainer) {
+                $n = @(Get-ChildItem -LiteralPath $f.FullName -File -Recurse -ErrorAction SilentlyContinue).Count
+                $tray.Notify(5000, '收到 AirDrop 資料夾', "$($f.Name)（$n 個檔案，點這裡顯示）", 'Info')
+            } else {
+                $tray.Notify(5000, '收到 AirDrop 檔案', "$($f.Name)（點這裡顯示）", 'Info')
+            }
         }
     }
     if ($s.ContainsKey('lasturl')) {
@@ -479,7 +560,6 @@ $bleTimer.Add_Tick({ Sync-Ble })
 
 # ---- sending: target, requests, queue --------------------------------------
 $Outbox       = Join-Path $AppDir 'outbox'
-$SettingsFile = Join-Path $AppDir 'settings.txt'
 New-Item -ItemType Directory -Force $Outbox | Out-Null
 $Utf8NoBom = New-Object Text.UTF8Encoding $false
 
@@ -488,12 +568,9 @@ function ConvertTo-WslPath([string]$p) {
     return '/mnt/' + $full.Substring(0, 1).ToLower() + ($full.Substring(2) -replace '\\', '/')
 }
 
-function Get-Target {
-    try { foreach ($l in [IO.File]::ReadAllLines($SettingsFile)) { if ($l -like 'target=*') { return $l.Substring(7) } } } catch {}
-    return ''
-}
+function Get-Target { return (Get-Setting 'target') }
 function Set-Target([string]$name) {
-    [IO.File]::WriteAllLines($SettingsFile, [string[]]@("target=$name"), $Utf8NoBom)
+    Set-Setting 'target' $name
     $miTarget.Text = "選擇傳送對象…（目前：$name）"
 }
 
@@ -557,33 +634,57 @@ function Process-Outbox {
     try { Process-OutboxCore } finally { $script:outboxBusy = $false }
 }
 
+$StallMinutes = 3   # give up only when a send makes no progress for this long
+
 function Process-OutboxCore {
     if ($script:sending) {
         $s = $script:sending
-        if (-not (Test-Path $s.result) -and ((Get-Date) - $s.started).TotalMinutes -gt 3) {
+        # progress written by airdrop-ctl send: "stage=sending sent=N total=M"
+        $p = ''
+        try { $p = ([IO.File]::ReadAllText($s.progress)).Trim() } catch {}
+        if ($p -and $p -ne $s.lastProgress) { $s.lastProgress = $p; $s.lastChange = Get-Date }
+        if ($p -match 'stage=(\w+) sent=(\d+) total=(\d+)') {
+            $stage = $matches[1]; $sent = [double]$matches[2]; $total = [double]$matches[3]
+            $script:sendStatus = switch ($stage) {
+                'searching'  { "正在尋找 $($s.to)…" }
+                'connecting' { "已找到 $($s.to)，等待接受…" }
+                default      { if ($total -gt 0) { "傳送中 {0:0}%（{1}）" -f (100 * $sent / $total), $s.what } else { "傳送中…（$($s.what)）" } }
+            }
+        }
+        if (-not (Test-Path $s.result) -and ((Get-Date) - $s.lastChange).TotalMinutes -gt $StallMinutes) {
             # never kill the wsl.exe client; just stop waiting for it
-            Remove-Item $s.req -ErrorAction SilentlyContinue
-            $script:sending = $null
-            $tray.Notify(9000, 'AirDrop 傳送逾時', "$($s.what) → $($s.to)", 'Info')
+            Remove-Item $s.req, $s.progress -ErrorAction SilentlyContinue
+            $script:sending = $null; $script:sendStatus = $null
+            $tray.Notify(9000, 'AirDrop 傳送逾時', "$($s.what) → $($s.to)：$StallMinutes 分鐘沒有進度", 'Info')
             return
         }
         if (Test-Path $s.result) {
             $txt = [IO.File]::ReadAllText($s.result, [Text.Encoding]::UTF8)
-            Remove-Item $s.req, $s.result -ErrorAction SilentlyContinue
-            $script:sending = $null
+            Remove-Item $s.req, $s.result, $s.progress -ErrorAction SilentlyContinue
+            $script:sending = $null; $script:sendStatus = $null
             if ($txt -match '(?m)^rc=0' -and $txt -match '(?m)^delivered') {
                 $tray.Notify(6000, 'AirDrop 已送達', "$($s.what) → $($s.to)", 'Info')
             } elseif ($txt -match '(?m)declined|rejected') {
                 $tray.Notify(7000, 'AirDrop 被拒絕', "$($s.to) 拒絕了 $($s.what)", 'Info')
+            } elseif ($txt -notmatch '(?m)^sending to ') {
+                # never got as far as connecting: phone asleep/locked, not in
+                # Everyone mode, or renamed since it was picked
+                $tray.Notify(10000, "AirDrop：找不到「$($s.to)」",
+                    'iPhone 要解鎖、AirDrop 設為「所有人（10 分鐘）」。如果 iPhone 改過名稱，請用「選擇傳送對象」重新選。', 'Info')
             } else {
                 $last = ($txt -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 1)
-                $tray.Notify(9000, 'AirDrop 傳送失敗', "$($s.what)：$last（iPhone 要解鎖並設為「所有人」）", 'Info')
+                $tray.Notify(9000, 'AirDrop 傳送失敗', "$($s.what)：$last", 'Info')
             }
         }
         return
     }
     $next = Get-ChildItem -File (Join-Path $Outbox '*.req') -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -First 1
     if (-not $next) { return }
+    # Only start once the AWDL radio is up (e.g. right after 繼續接收 / boot WSL
+    # takes ~30-60 s); until then the request just waits in the queue.
+    if ($script:paused) { $script:sendStatus = '已暫停：按「繼續接收」後才會傳送'; return }
+    $st = Get-Status
+    if ($st.awdl -ne 'up' -or $st.radio -ne 'active') { $script:sendStatus = '等待 AirDrop 就緒後傳送…'; return }
     $lines = @([IO.File]::ReadAllLines($next.FullName, [Text.Encoding]::UTF8) | Where-Object { $_ })
     if (-not ($lines | Where-Object { $_ -like 'TO:*' })) {
         $to = Select-Target
@@ -599,8 +700,10 @@ function Process-OutboxCore {
     else { $what = "$($files.Count) 個檔案" }
     $script:sending = @{
         req = $next.FullName; result = [IO.Path]::ChangeExtension($next.FullName, '.result')
-        to = $to; what = $what; started = Get-Date
+        progress = [IO.Path]::ChangeExtension($next.FullName, '.progress')
+        to = $to; what = $what; started = Get-Date; lastChange = Get-Date; lastProgress = ''
     }
+    $script:sendStatus = "正在尋找 $to…"
     $tray.Notify(6000, 'AirDrop 傳送中…', "$what → $to（請在 iPhone 上接受）", 'Info')
     Start-Background 'wsl.exe' ("$WslExec /usr/local/bin/airdrop-ctl " + (Join-Args @('send', (ConvertTo-WslPath $next.FullName)))) | Out-Null
 }
@@ -614,18 +717,41 @@ function Update-Status {
     if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
     $tray.Text = $tip
     if ($t -like '就緒*')                          { $tray.Icon = $iconOk }
-    elseif ($t -like '找不到*' -or $t -like '後端*' -or $t -like '沒插*' -or $t -like '新 USB*') { $tray.Icon = $iconBad }
+    elseif ($t -like '找不到*' -or $t -like '後端*' -or $t -like '沒插*' -or $t -like '新 USB*' -or
+            $t -like 'WSL 核心*' -or $t -like '驅動重新編譯失敗*') { $tray.Icon = $iconBad }
     else                                           { $tray.Icon = $iconWait }
-    if ($s.receiver -eq 'inactive') { $miPause.Text = '繼續接收' } else { $miPause.Text = '暫停接收' }
+    if ($script:paused) { $miPause.Text = '繼續接收' } else { $miPause.Text = '暫停接收' }
+    if ($script:sendStatus) {   # show send progress in the tooltip
+        $tip = "AirDrop：$script:sendStatus"
+        if ($tip.Length -gt 63) { $tip = $tip.Substring(0, 63) }
+        $tray.Text = $tip
+    }
     Check-NewItems $s
 }
 
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 5000
 $ErrLog = Join-Path $AppDir 'tray-error.log'
+function Write-ErrLog([string]$msg) {
+    try {
+        if ((Test-Path $ErrLog) -and (Get-Item $ErrLog).Length -gt 256KB) { Move-Item $ErrLog "$ErrLog.old" -Force }
+        Add-Content -Path $ErrLog -Encoding UTF8 -Value "$(Get-Date -Format s) $msg"
+    } catch {}
+}
+$script:lastTick = Get-Date
 $timer.Add_Tick({
-    try { Start-Backend; Update-Status; Process-Outbox }
-    catch { Add-Content -Path $ErrLog -Encoding UTF8 -Value "$(Get-Date -Format s) $($_.Exception.Message) @ $($_.InvocationInfo.PositionMessage)" }
+    try {
+        # a gap much longer than the 5 s interval means the PC was asleep: the
+        # usbip link to WSL often doesn't survive that, so re-attach from scratch
+        $gap = ((Get-Date) - $script:lastTick).TotalSeconds
+        $script:lastTick = Get-Date
+        if ($gap -gt 60 -and -not $script:paused) {
+            Write-ErrLog "resume after $([int]$gap) s: re-attaching the adapter"
+            Stop-Attacher
+        }
+        Start-Backend; Update-Status; Process-Outbox
+    }
+    catch { Write-ErrLog "$($_.Exception.Message) @ $($_.InvocationInfo.PositionMessage)" }
 })
 
 $t0 = Get-Target

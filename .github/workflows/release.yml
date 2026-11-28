@@ -1,0 +1,41 @@
+# Build ble-adv.exe (self-contained, single file) and attach it to the GitHub
+# release for the pushed tag. install.ps1 downloads it from the latest release
+# and checks it against the SHA-256 digest GitHub shows for the asset, so users
+# don't need the .NET SDK.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ble-adv:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Build ble-adv.exe
+        shell: pwsh
+        run: |
+          dotnet publish windows/ble-adv/ble-adv.csproj -c Release -r win-x64 --self-contained `
+            -p:PublishSingleFile=true -o out --nologo
+          Get-FileHash out/ble-adv.exe -Algorithm SHA256 | Format-List
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ github.ref_name }}'
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) { gh release create $tag --title $tag --generate-notes }
+          gh release upload $tag out/ble-adv.exe --clobber

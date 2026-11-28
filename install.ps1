@@ -13,10 +13,19 @@
 param(
     [string]$InstallDir = (Join-Path $env:USERPROFILE 'AirDropTray'),
     [string]$Distro     = 'Ubuntu-24.04',
-    [string]$RecvDir    = (Join-Path $env:USERPROFILE 'Downloads\AirDrop'),
+    [string]$RecvDir    = '',     # default: <your Downloads folder>\AirDrop
     [string]$HwIds      = '2357:011e,2357:0120,2357:011f',
-    [switch]$Rebuild
+    [string]$RepoSlug   = 'BFTing/wsl-drop',   # where prebuilt ble-adv.exe releases live
+    [switch]$Rebuild,
+    [switch]$BuildBle,            # build ble-adv.exe from source instead of downloading it
+    [switch]$NoCompact            # skip shrinking the WSL disk after the driver build
 )
+if (-not $RecvDir) {
+    # the real Downloads folder (may have been moved to another drive / OneDrive)
+    $dl = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders' -ErrorAction SilentlyContinue).'{374DE290-123F-4565-9164-39C4925E467B}'
+    if (-not $dl) { $dl = Join-Path $env:USERPROFILE 'Downloads' }
+    $RecvDir = Join-Path ([Environment]::ExpandEnvironmentVariables($dl)) 'AirDrop'
+}
 $ErrorActionPreference = 'Stop'
 $Repo   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Usbipd = 'C:\Program Files\usbipd-win\usbipd.exe'
@@ -59,7 +68,7 @@ if (-not (Test-Path $Usbipd)) {
 # ---- 3. Windows app files --------------------------------------------------
 Step "Tray app -> $InstallDir"
 New-Item -ItemType Directory -Force $InstallDir, $RecvDir, (Join-Path $InstallDir 'outbox') | Out-Null
-foreach ($f in 'AirDropTray.ps1', 'start.vbs', 'send.ps1', 'send.vbs') {
+foreach ($f in 'AirDropTray.ps1', 'start.vbs', 'send.ps1', 'send.vbs', 'compact-wsl-disk.ps1') {
     Copy-Item (Join-Path $Repo "windows\$f") $InstallDir -Force
 }
 [IO.File]::WriteAllLines((Join-Path $InstallDir 'config.txt'),
@@ -68,7 +77,25 @@ foreach ($f in 'AirDropTray.ps1', 'start.vbs', 'send.ps1', 'send.vbs') {
 # ---- 4. BLE helper (wakes the iPhone for sending) --------------------------
 Step 'BLE helper (ble-adv.exe)'
 $bleExe = Join-Path $InstallDir 'ble\ble-adv.exe'
-if ($Rebuild -or -not (Test-Path $bleExe)) {
+if (($Rebuild -or -not (Test-Path $bleExe)) -and -not $BuildBle) {
+    # prebuilt by GitHub Actions; checked against the SHA-256 digest GitHub publishes
+    try {
+        $rel = Invoke-RestMethod "https://api.github.com/repos/$RepoSlug/releases/latest" -Headers @{ 'User-Agent' = 'wsl-drop-installer' }
+        $asset = $rel.assets | Where-Object name -eq 'ble-adv.exe' | Select-Object -First 1
+        if (-not $asset -or $asset.digest -notmatch '^sha256:([0-9a-f]{64})$') { throw 'no ble-adv.exe with a digest in the latest release' }
+        $want = $matches[1]
+        New-Item -ItemType Directory -Force (Split-Path $bleExe) | Out-Null
+        $tmp = "$bleExe.download"
+        Invoke-WebRequest $asset.browser_download_url -OutFile $tmp -UseBasicParsing
+        $got = (Get-FileHash $tmp -Algorithm SHA256).Hash.ToLower()
+        if ($got -ne $want) { Remove-Item $tmp -Force; throw "checksum mismatch ($got)" }
+        Move-Item $tmp $bleExe -Force
+        Write-Host "Downloaded ble-adv.exe from release $($rel.tag_name) (sha256 verified)"
+    } catch {
+        Write-Warning "Prebuilt ble-adv.exe not used ($($_.Exception.Message)); building it from source."
+    }
+}
+if (($Rebuild -and $BuildBle) -or -not (Test-Path $bleExe)) {
     if (-not (Get-Command dotnet -ErrorAction SilentlyContinue) -or -not (& dotnet --list-sdks)) {
         Write-Host 'Installing the .NET SDK with winget (needed once, to build ble-adv.exe)...'
         & winget install --exact Microsoft.DotNet.SDK.9
@@ -87,6 +114,22 @@ $stage = '/tmp/airdrop-wsl-setup'
 Wsl-Root "rm -rf $stage && cp -r '$wslRepo/wsl' $stage && find $stage -type f -exec sed -i 's/\r`$//' {} + && chmod +x $stage/*.sh"
 $rb = if ($Rebuild) { ' --rebuild' } else { '' }
 Wsl-Root "$stage/setup.sh --win-app-dir '$InstallDir' --recv-dir '$RecvDir'$rb"
+
+# The driver build fills ~15 GB inside WSL and then deletes it, but the .vhdx
+# file on Windows never shrinks by itself: compact it (admin, shuts WSL down).
+$lx = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' | ForEach-Object { Get-ItemProperty $_.PSPath } | Where-Object DistributionName -eq $Distro
+$vhdx = if ($lx) { Join-Path $lx.BasePath 'ext4.vhdx' } else { '' }
+if (-not $NoCompact -and $vhdx -and (Test-Path $vhdx)) {
+    $usedGB = [double]((& wsl.exe -d $Distro -u root --exec df --output=used -B1G / | Select-Object -Last 1).Trim())
+    $fileGB = (Get-Item $vhdx).Length / 1GB
+    if ($fileGB - $usedGB -gt 8) {
+        Step ("Shrinking the WSL disk ({0:N0} GB file, {1:N0} GB used; Windows will ask for approval)" -f $fileGB, $usedGB)
+        try {
+            # runs as you; it asks for admin only for diskpart
+            & (Join-Path $InstallDir 'compact-wsl-disk.ps1') -Distro $Distro
+        } catch { Write-Warning "Skipped shrinking the WSL disk ($($_.Exception.Message)); you can do it later from the tray menu." }
+    }
+}
 
 # ---- 6. share the USB adapter with WSL (admin, once per device) ------------
 Step 'USB adapter'
